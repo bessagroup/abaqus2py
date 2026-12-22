@@ -68,6 +68,7 @@ $\frac{d}{D_1}$	|`ratio_d`
 | `post_processing.py` | Scalar `get_results` post-processing (`sigma_crit`, `energy`, 3-class `coilable`) run as the pipeline's final step |
 | `sweep_e_max.py` | Standalone `abaqus python` sweep extracting the scalar `E_max` from the retained Riks odbs of a completed run (license-free; run via `sbatch`) |
 | `backfill_scalars.py` | Applies the `get_results` step to a run that finished before the step existed (optionally merging a `sweep_e_max.py` CSV), updating the run folder in place |
+| `rerun_failed.py` | Selects the designs of a run that have no result, and merges the results of their re-run |
 | `config.yaml` | Configuration file for the experiment |
 | `cluster/` | Hydra config group selecting the execution backend: `local` (in-process), or the `brown` / `brown_mbessa` SLURM configs for Brown's Oscar cluster |
 | `run_slurm.sh` | `sbatch` launcher that submits the pipeline to SLURM |
@@ -95,6 +96,28 @@ This study is built on the `f3dasm` [`Pipeline`](https://f3dasm.readthedocs.io/e
 1. Pick the cluster config that matches your allocation, or edit one to match your cluster (partition, account, and the `env_setup` module loads your ABAQUS install needs). The shipped configs target Brown's Oscar cluster: `cluster/brown.yaml` (general `default` allocation) and `cluster/brown_mbessa.yaml` (the `mbessa-condo` condo allocation); both load the Bessa-group ABAQUS build with `module load abaqus/2024-mbessa-pskx`.
 2. Submit with `sbatch run_slurm.sh` (which runs `uv run main.py cluster=brown_mbessa ++mode=slurm ++rootdir=...`), or directly: `uv run main.py cluster=brown ++mode=slurm ++rootdir=/path/to/scratch`.
 
+
+### Running the failed designs of a run again
+
+A design failed when its `coilable` cell in `output.csv` is empty. The job status does not show failures.
+
+1. Write the failed designs to a new ExperimentData. The file `design_ids.csv` in that folder gives the design ID of each new row.
+
+   ```bash
+   uv run python rerun_failed.py select <run_dir> <select_dir>
+   ```
+
+2. Run the pipeline on that ExperimentData.
+
+   ```bash
+   sbatch run_slurm.sh '~experimentdata.from_sampling' ++experimentdata.from_file=<select_dir>
+   ```
+
+3. When the pipeline ends, copy `design_ids.csv` to the new run folder. Then merge the two runs. The script writes a new folder and does not change the two runs.
+
+   ```bash
+   uv run python rerun_failed.py merge <run_dir> <rerun_dir> <merged_dir>
+   ```
 
 ## Results
 
@@ -248,6 +271,18 @@ When `from_sampling` is set, the design domain is taken from `config.domain` (th
 | Name    | Type | Description |
 |---------|------|-------------|
 | rootdir | `str` or `null` | Root directory under which the pipeline creates its run folder. `null` uses the current directory. |
+
+### array
+
+SLURM array settings of the `lin_buckle` and `riks` steps. Each key is passed to `f3dasm.SlurmResources`.
+
+| Name | Type | Description |
+|------|------|-------------|
+| submission | `str` | `refill`: short orchestrator jobs keep `max_concurrent` tasks in the queue, so one slow design holds only its own slot. `waves`: each array waits for the whole previous array. |
+| refill_interval | `int` | Seconds between two refill jobs. The interval grows up to 8 times this value while no slot is free. |
+| max_concurrent | `int` | Maximum number of tasks at the same time. Keep it below the 32 license tokens (QAE) that `abaqus cae` uses on Oscar. |
+| max_jobs_per_task | `int` | Number of designs that one task runs, one after the other. |
+| time | `str` | Time limit of one task. A task that reaches the limit loses the designs that it did not run yet. |
 
 ### cluster
 The `cluster` config group (`cluster/local.yaml`, `cluster/brown.yaml`, `cluster/brown_mbessa.yaml`) selects the execution backend. When `cluster.enabled` is `true`, the remaining `cluster.*` keys (`partition`, `account`, `runner`, `env_setup`, `env_vars`) are passed to [`f3dasm.SlurmCluster`](https://f3dasm.readthedocs.io/en/latest/) to generate the SLURM scripts. The two Brown configs differ only by `account` (`default` vs `mbessa-condo`) and both load `module load abaqus/2024-mbessa-pskx` via `env_setup`. Select with e.g. `cluster=brown_mbessa`.
