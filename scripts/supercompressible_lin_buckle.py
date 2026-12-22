@@ -403,14 +403,14 @@ def main(dict):
     # at 20 so the stored loads/max_disps arrays keep their shape across
     # datasets; the larger iteration budget makes the high modes converge.
     # A budget of 300 still failed for 62 of the 14,056 solved designs of the
-    # 7D run 1783514940.
+    # 7D run 1783514940. The slowest of them needs 2246 iterations.
     step_name = "BUCKLE_STEP"
     model.BuckleStep(
         step_name,
         numEigen=20,
         previous="Initial",
         minEigen=0.0,
-        maxIterations=3000,
+        maxIterations=10000,
     )
 
     # set bcs (displacement)
