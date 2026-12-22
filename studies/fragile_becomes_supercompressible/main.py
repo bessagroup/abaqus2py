@@ -358,15 +358,10 @@ def build_pipeline(config: DictConfig) -> Pipeline:
                 block=simulator_lin_buckle,
                 dependency="afterok",
                 parallel=True,
-                # Each task's pre-/post-processing runs `abaqus cae`, which
-                # checks out a QAE token. Brown's shared DSLS pool has only
-                # 32 QAE tokens (`abaqus licensing dslsstat -usage`), so a
-                # wider array just stalls in the license queue (or trips
-                # connection timeouts at saturation). `max_concurrent` stays
-                # below 32 to leave headroom for the pre/post overlap and
-                # other users.
+                # Two license pools of Brown limit `max_concurrent`, see the
+                # `array` section of config.yaml.
                 resources=SlurmResources(
-                    mem="4G", cpus_per_task=1, **config.array.lin_buckle
+                    cpus_per_task=1, **config.array.lin_buckle
                 ),
                 kwargs={"pass_id": True},
             ),
@@ -383,12 +378,7 @@ def build_pipeline(config: DictConfig) -> Pipeline:
                 block=simulator_riks,
                 dependency="afterok",
                 parallel=True,
-                # Capped by the 32-token QAE (`abaqus cae`) pool, as in
-                # lin_buckle above; the Riks solve's SRU tokens are not the
-                # limiter (24 x 15 = 360 < 768 available).
-                resources=SlurmResources(
-                    mem="4G", cpus_per_task=1, **config.array.riks
-                ),
+                resources=SlurmResources(cpus_per_task=1, **config.array.riks),
                 kwargs={"pass_id": True},
             ),
             Step(

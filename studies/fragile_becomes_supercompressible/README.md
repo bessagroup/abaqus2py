@@ -278,10 +278,11 @@ SLURM array settings of the `lin_buckle` and `riks` steps. Each key is passed to
 
 | Name | Type | Description |
 |------|------|-------------|
-| submission | `str` | `refill`: short orchestrator jobs keep `max_concurrent` tasks in the queue, so one slow design holds only its own slot. `waves`: each array waits for the whole previous array. |
+| submission | `str` | `refill`: short orchestrator jobs keep `max_concurrent` tasks in the queue, so one slow design holds only its own slot. `waves`: each array waits for the whole previous array. Do not use `waves` with more than one design per task, because f3dasm can skip designs ([f3dasm #374](https://github.com/bessagroup/f3dasm/issues/374)). |
 | refill_interval | `int` | Seconds between two refill jobs. The interval grows up to 8 times this value while no slot is free. |
-| max_concurrent | `int` | Maximum number of tasks at the same time. Keep it below the 32 license tokens (QAE) that `abaqus cae` uses on Oscar. |
+| max_concurrent | `int` | Maximum number of tasks at the same time. The Abaqus licenses limit it, see the comment in `config.yaml`. |
 | max_jobs_per_task | `int` | Number of designs that one task runs, one after the other. |
+| mem | `str` | Memory of one task. |
 | time | `str` | Time limit of one task. A task that reaches the limit loses the designs that it did not run yet. |
 
 ### cluster
