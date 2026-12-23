@@ -95,6 +95,7 @@ def test_merge_puts_results_in_the_row_of_the_design(run_dir, tmp_path):
     table = pd.read_csv(
         data / "output.csv", index_col=0, dtype=str, keep_default_na=False
     )
+    table.index = table.index.astype(int)  # text index from pandas 3
     assert table["coilable"].tolist() == ["1.0", "", "0.0", "1.0", "1.0"]
     assert table.loc[0, "sigma_crit"] == "28.55621650932023"
     assert table.loc[3, "loads"] == "loads/3.npy"

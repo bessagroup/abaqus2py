@@ -50,12 +50,15 @@ ID_FILE = "design_ids.csv"
 
 def _read(run_dir: Path, table: str) -> pd.DataFrame:
     # Text cells: a merge must not change the digits of the other rows.
-    return pd.read_csv(
+    df = pd.read_csv(
         run_dir / DATA / f"{table}.csv",
         index_col=0,
         dtype=str,
         keep_default_na=False,
     )
+    # From pandas 3, dtype=str also applies to the index: design IDs are int.
+    df.index = df.index.astype(int)
+    return df
 
 
 def select(
