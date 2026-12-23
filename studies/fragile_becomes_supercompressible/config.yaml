@@ -42,6 +42,38 @@ get_results:
   additional_strain_thresh: 0.05
   n_interpolation: 10000
 
+# SLURM array settings of the two Abaqus steps, passed to
+# f3dasm.SlurmResources. In "refill" mode, a chain of short orchestrator jobs
+# keeps `max_concurrent` tasks in the queue, so one slow design holds only its
+# own slot. Each task runs `max_jobs_per_task` designs one after the other:
+# with one design per task, a 24 s buckling job would leave its slot empty
+# until the next poll. A design that fails does not stop the task. A task that
+# reaches `time` loses the designs that it did not run yet.
+#
+# Do not use "waves" with more than one design per task, unless the array size
+# is exact: f3dasm can skip designs silently (bessagroup/f3dasm#374).
+#
+# Licenses limit `max_concurrent`, and all of Brown shares them. `abaqus cae`
+# holds one of 32 QAE tokens while it builds a model or reads results: about
+# half of the time of a buckling design, a few seconds of a Riks design. Each
+# solve holds 15 of 768 SRU tokens, so at most 51 solves run at the same time.
+# Peak memory of the July 2026 runs: 0.8 GB per task.
+array:
+  lin_buckle:
+    submission: refill
+    refill_interval: 60
+    max_concurrent: 32
+    max_jobs_per_task: 40
+    mem: 2G
+    time: "03:00:00"
+  riks:
+    submission: refill
+    refill_interval: 60
+    max_concurrent: 40
+    max_jobs_per_task: 40
+    mem: 2G
+    time: "12:00:00"
+
 # Execution mode of the pipeline: "local" or "slurm". Overridden to "slurm"
 # by run_slurm.sh / when selecting a SLURM cluster (e.g. cluster=brown_mbessa)
 # on an HPC system.
