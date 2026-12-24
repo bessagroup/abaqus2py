@@ -65,8 +65,13 @@ $\frac{d}{D_1}$	|`ratio_d`
 | File/Folder | Description |
 |-------------|-------------|
 | `main.py` | `f3dasm` Pipeline script that runs the experiment |
+| `post_processing.py` | Scalar `get_results` post-processing (`sigma_crit`, `energy`, 3-class `coilable`) run as the pipeline's final step |
+| `sweep_e_max.py` | Standalone `abaqus python` sweep extracting the scalar `E_max` from the retained Riks odbs of a completed run (license-free; run via `sbatch`) |
+| `backfill_scalars.py` | Applies the `get_results` step to a run that finished before the step existed (optionally merging a `sweep_e_max.py` CSV), updating the run folder in place |
+| `rerun_failed.py` | Selects the designs of a run that have no result, and merges the results of their re-run |
 | `config.yaml` | Configuration file for the experiment |
-| `cluster/` | Hydra config group selecting `local` (in-process) or `slurm` execution |
+| `cluster/` | Hydra config group selecting the execution backend: `local` (in-process), or the `brown` / `brown_mbessa` SLURM configs for Brown's Oscar cluster |
+| `riks_solver/` | Hydra config group with the solver configurations of the Riks step: `standard` (one configuration) or `sequence` (for the 3D problem) |
 | `run_slurm.sh` | `sbatch` launcher that submits the pipeline to SLURM |
 | `README.md` | Explanation of this experiment |
 | `img/` | Folder with images used in this file |
@@ -74,7 +79,7 @@ $\frac{d}{D_1}$	|`ratio_d`
 
 > A run folder (under `rootdir`, the current directory by default) is created when the experiment has been run for the first time.
 
-This study is built on the `f3dasm` [`Pipeline`](https://f3dasm.readthedocs.io/en/latest/) API. `main.py` defines a five-step pipeline — `create` → `lin_buckle` → `reset` → `riks` → `post` — and `f3dasm` owns all array-job submission, dependency handling and synchronization for both local and SLURM execution. The `lin_buckle` and `riks` simulations are driven by `abaqus2py`'s `F3DASMAbaqusSimulator`.
+This study is built on the `f3dasm` [`Pipeline`](https://f3dasm.readthedocs.io/en/latest/) API. `main.py` defines a six-step pipeline — `create` → `lin_buckle` → `reset` → `riks` → `post` → `get_results` — and `f3dasm` owns all array-job submission, dependency handling and synchronization for both local and SLURM execution. The `lin_buckle` and `riks` simulations are driven by `abaqus2py`'s `F3DASMAbaqusSimulator`.
 
 ## Usage
 
@@ -89,9 +94,43 @@ This study is built on the `f3dasm` [`Pipeline`](https://f3dasm.readthedocs.io/e
 
 ### Running the experiment on a SLURM cluster
 
-1. Edit `cluster/slurm.yaml` to match your cluster (partition, account, and the `env_setup` module loads your ABAQUS install needs).
-2. Submit with `sbatch run_slurm.sh` (which runs `uv run main.py cluster=slurm ++mode=slurm ++rootdir=...`), or directly: `uv run main.py cluster=slurm ++mode=slurm ++rootdir=/path/to/scratch`.
+1. Pick the cluster config that matches your allocation, or edit one to match your cluster (partition, account, and the `env_setup` module loads your ABAQUS install needs). The shipped configs target Brown's Oscar cluster: `cluster/brown.yaml` (general `default` allocation) and `cluster/brown_mbessa.yaml` (the `mbessa-condo` condo allocation); both load the Bessa-group ABAQUS build with `module load abaqus/2024-mbessa-pskx`.
+2. Submit with `sbatch run_slurm.sh` (which runs `uv run main.py cluster=brown_mbessa ++mode=slurm ++rootdir=...`), or directly: `uv run main.py cluster=brown ++mode=slurm ++rootdir=/path/to/scratch`.
 
+
+### Solver configurations of the Riks step
+
+A Riks analysis can stop before the design is fully compressed. Its largest strain is then only a lower bound, so a class 1 label can be wrong. With `riks_solver=sequence`, such a design runs again with the next solver configuration, until its class is certain: the strain exceeds `get_results.max_strain`, or the compression reaches `riks_solver.min_compression`. If no configuration gives a certain class, the result with the largest compression is kept.
+
+```bash
+sbatch run_slurm.sh riks_solver=sequence
+```
+
+- The output column `riks_configuration` names the configuration of the kept result.
+- The files of the kept result are in `riks/<id>`. The files of the other attempts are in `riks_attempts/<id>/<configuration name>`.
+- The default is `riks_solver=standard`, which runs each design once. Use it for the 7D problem, because its Riks analysis writes no strain.
+
+### Running the failed designs of a run again
+
+A design failed when its `coilable` cell in `output.csv` is empty. The job status does not show failures.
+
+1. Write the failed designs to a new ExperimentData. The file `design_ids.csv` in that folder gives the design ID of each new row.
+
+   ```bash
+   uv run python rerun_failed.py select <run_dir> <select_dir>
+   ```
+
+2. Run the pipeline on that ExperimentData.
+
+   ```bash
+   sbatch run_slurm.sh '~experimentdata.from_sampling' ++experimentdata.from_file=<select_dir>
+   ```
+
+3. When the pipeline ends, copy `design_ids.csv` to the new run folder. Then merge the two runs. The script writes a new folder and does not change the two runs.
+
+   ```bash
+   uv run python rerun_failed.py merge <run_dir> <rerun_dir> <merged_dir>
+   ```
 
 ## Results
 
@@ -105,6 +144,8 @@ The following subdirectories are created:
 * `.hydra`: Contains the `config.yaml` file used to run the experiment.
 * `lin_buckle` and `riks`: Contain the ABAQUS simulation results for the linear buckling and Riks analysis, respectively.
 
+
+The `get_results` step adds the scalar quantities of interest to the output columns of the `ExperimentData`: `sigma_crit` (critical buckling stress, kPa), `energy` (absorbed energy; empty when the Riks curve has no usable post-peak softening branch) and the 3-class `coilable` label (`0` = not coilable, `1` = coilable, `2` = coilable with max material strain above `get_results.max_strain`; the class-2 upgrade needs the `E_max` scalar extracted by the Riks post-processing script).
 
 Lastly, a log file `main.log` is created.
 
@@ -244,8 +285,21 @@ When `from_sampling` is set, the design domain is taken from `config.domain` (th
 |---------|------|-------------|
 | rootdir | `str` or `null` | Root directory under which the pipeline creates its run folder. `null` uses the current directory. |
 
+### array
+
+SLURM array settings of the `lin_buckle` and `riks` steps. Each key is passed to `f3dasm.SlurmResources`.
+
+| Name | Type | Description |
+|------|------|-------------|
+| submission | `str` | `refill`: short orchestrator jobs keep `max_concurrent` tasks in the queue, so one slow design holds only its own slot. `waves`: each array waits for the whole previous array. Do not use `waves` with more than one design per task, because f3dasm can skip designs ([f3dasm #374](https://github.com/bessagroup/f3dasm/issues/374)). |
+| refill_interval | `int` | Seconds between two refill jobs. The interval grows up to 8 times this value while no slot is free. |
+| max_concurrent | `int` | Maximum number of tasks at the same time. The Abaqus licenses limit it, see the comment in `config.yaml`. |
+| max_jobs_per_task | `int` | Number of designs that one task runs, one after the other. |
+| mem | `str` | Memory of one task. |
+| time | `str` | Time limit of one task. A task that reaches the limit loses the designs that it did not run yet. |
+
 ### cluster
-The `cluster` config group (`cluster/local.yaml`, `cluster/slurm.yaml`) selects the execution backend. When `cluster.enabled` is `true`, the remaining `cluster.*` keys (`partition`, `account`, `runner`, `env_setup`, `env_vars`) are passed to [`f3dasm.SlurmCluster`](https://f3dasm.readthedocs.io/en/latest/) to generate the SLURM scripts. Select with e.g. `cluster=slurm`.
+The `cluster` config group (`cluster/local.yaml`, `cluster/brown.yaml`, `cluster/brown_mbessa.yaml`) selects the execution backend. When `cluster.enabled` is `true`, the remaining `cluster.*` keys (`partition`, `account`, `runner`, `env_setup`, `env_vars`) are passed to [`f3dasm.SlurmCluster`](https://f3dasm.readthedocs.io/en/latest/) to generate the SLURM scripts. The two Brown configs differ only by `account` (`default` vs `mbessa-condo`) and both load `module load abaqus/2024-mbessa-pskx` via `env_setup`. Select with e.g. `cluster=brown_mbessa`.
 
 ### imperfection
 
@@ -253,6 +307,16 @@ The `cluster` config group (`cluster/local.yaml`, `cluster/slurm.yaml`) selects 
 |--------------|--------|------------------------|
 | mean      | `float` | Mean value of lognormal distribution |
 | std         | `float`    | Standard deviation value of lognormal distribution |
+
+### get_results
+
+Thresholds of the scalar post-processing step (`post_processing.py`).
+
+| Name         | Type   | Description            |
+|--------------|--------|------------------------|
+| max_strain      | `float` | Material strain above which a coilable design is upgraded to class 2 (needs the `E_max` scalar from the Riks post-processing) |
+| additional_strain_thresh | `float` | Post-peak strain margin required for the energy to be defined |
+| n_interpolation | `int` | Number of interpolation points for the energy integral |
 
 ### scripts
 

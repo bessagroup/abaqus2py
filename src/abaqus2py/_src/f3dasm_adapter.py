@@ -60,7 +60,13 @@ class F3DASMAbaqusSimulator(DataGenerator):
         the current working directory.
     max_waiting_time : int, optional
         Maximum waiting time (seconds) for the Abaqus job to finish, by
-        default 60.
+        default 60. When ``max_stall_time`` is set, this only bounds the
+        total runtime and can be set generously.
+    max_stall_time : int, optional
+        Maximum time (seconds) to tolerate the job's working directory
+        showing no file activity while waiting for completion; a stalled job
+        is terminated and reported. ``None`` (default) disables stall
+        detection. See :class:`AbaqusSimulator`.
 
     Attributes
     ----------
@@ -93,12 +99,14 @@ class F3DASMAbaqusSimulator(DataGenerator):
         working_directory: Optional[str] = None,
         max_waiting_time: int = 60,
         post_function_name: Optional[str] = None,
+        max_stall_time: Optional[int] = None,
     ):
         simulator_kwargs: dict[str, Any] = {
             "num_cpus": num_cpus,
             "delete_odb": delete_odb,
             "delete_temp_files": delete_temp_files,
             "max_waiting_time": max_waiting_time,
+            "max_stall_time": max_stall_time,
         }
         if working_directory is not None:
             simulator_kwargs["working_directory"] = Path(working_directory)
@@ -144,6 +152,35 @@ class F3DASMAbaqusSimulator(DataGenerator):
             ``int``/``float``/``bool`` and ``str``) are stored in memory;
             other objects (arrays, lists, ...) are written to disk.
         """
+        results = self.simulate(experiment_sample, id=id, **kwargs)
+        return self.store_results(experiment_sample, results)
+
+    def simulate(
+        self,
+        experiment_sample: ExperimentSample,
+        id: Optional[int] = None,
+        **kwargs,
+    ) -> dict[str, Any]:
+        """Run the Abaqus simulation and return its results.
+
+        Does the work of :meth:`execute` but does not change the sample, so
+        a subclass can run several simulations and keep one of them.
+
+        Parameters
+        ----------
+        experiment_sample : ExperimentSample
+            The sample whose input data drives the simulation.
+        id : int, optional
+            The job index of this sample, used as the sub-directory name.
+        **kwargs
+            Additional simulation parameters. ``name`` replaces the
+            sub-directory name.
+
+        Returns
+        -------
+        dict[str, Any]
+            The content of ``results.pkl``.
+        """
         sim_parameters = experiment_sample.to_dict()
         if id is not None and "name" not in sim_parameters:
             sim_parameters["name"] = str(id)
@@ -165,10 +202,27 @@ class F3DASMAbaqusSimulator(DataGenerator):
             / "results.pkl"
         )
         with open(results_path, "rb") as f:
-            results: dict[str, Any] = pickle.load(
-                f, fix_imports=True, encoding="latin1"
-            )
+            return pickle.load(f, fix_imports=True, encoding="latin1")
 
+    @staticmethod
+    def store_results(
+        experiment_sample: ExperimentSample, results: dict[str, Any]
+    ) -> ExperimentSample:
+        """Store the results of a simulation on the sample.
+
+        Parameters
+        ----------
+        experiment_sample : ExperimentSample
+            The sample to update.
+        results : dict[str, Any]
+            Output names and values. Scalars are stored in memory, other
+            objects on disk.
+
+        Returns
+        -------
+        ExperimentSample
+            The same sample.
+        """
         for key, value in results.items():
             # np.isscalar covers Python and numpy int/float/bool/str scalars
             # but not arrays or 0-d ndarrays, which belong on disk.

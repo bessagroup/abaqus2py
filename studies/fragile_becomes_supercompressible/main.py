@@ -16,8 +16,18 @@ Pipeline steps
                      the Riks stage fans out over all designs again.
 4. ``riks``       -- run the Riks analysis per design (parallel); the Riks
                      pre-processing consumes the buckling odb from each
-                     design's ``lin_buckle/`` sub-directory.
-5. ``post``       -- collect the Riks results into the final ExperimentData.
+                     design's ``lin_buckle/`` sub-directory. Only coilable
+                     designs are simulated: samples whose buckling stage
+                     produced ``coilable = 0`` (or no result at all) are
+                     skipped and keep empty Riks outputs. A design whose
+                     class is still uncertain runs again with the next
+                     solver configuration (see ``RiksSequenceSimulator``).
+5. ``post``       -- collect the Riks results into the ExperimentData.
+6. ``get_results`` -- re-open every job and derive the scalar quantities
+                     of interest (``sigma_crit``, ``energy`` and the
+                     3-class ``coilable`` label) from the collected raw
+                     fields; pure NumPy/SciPy, run as a sequential
+                     sweep (see ``post_processing.py``).
 """
 
 #                                                                       Modules
@@ -25,6 +35,7 @@ Pipeline steps
 
 # Standard
 import logging
+import shutil
 from pathlib import Path
 from typing import Optional
 
@@ -44,11 +55,14 @@ from f3dasm import (
     create_sampler,
 )
 from f3dasm.design import Domain
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
+from post_processing import SupercompressiblePostProcessor
 
+# Local
 from abaqus2py import F3DASMAbaqusSimulator
 
 f3dasm_logger = logging.getLogger("f3dasm")
+logger = logging.getLogger("abaqus2py")
 
 #                                                          Authorship & Credits
 # =============================================================================
@@ -102,6 +116,23 @@ def log_normal_sampler(
 # =============================================================================
 
 
+def _gate_is_open(value) -> bool:
+    """Return whether a gate output allows a stage to run.
+
+    ``None`` (column missing), NaN (upstream stage failed, so the sample has
+    no value) and falsy values (``0``, ``0.0``, ``False``) all close the
+    gate; anything else opens it.
+    """
+    if value is None:
+        return False
+    try:
+        if np.isnan(value):
+            return False
+    except TypeError:
+        pass
+    return bool(value)
+
+
 class StagedAbaqusSimulator(F3DASMAbaqusSimulator):
     """:class:`F3DASMAbaqusSimulator` that writes into a per-run sub-directory.
 
@@ -113,11 +144,23 @@ class StagedAbaqusSimulator(F3DASMAbaqusSimulator):
     pipeline machinery while landing the ``lin_buckle/`` and ``riks/`` result
     trees under the pipeline's job directory in both local and SLURM modes.
 
+    A stage can be gated on an upstream result: with ``gate_key`` set, the
+    simulation only runs when that key in the sample's data is present,
+    non-NaN and truthy; otherwise the sample is returned untouched (the job
+    is marked finished with empty outputs for this stage). This both skips
+    physically meaningless runs (a Riks analysis of a non-coilable design)
+    and stops upstream failures from cascading into confusing downstream
+    errors (a sample whose buckling stage failed has no ``coilable`` value,
+    so the gate stays closed).
+
     Parameters
     ----------
     subdir : str
         Sub-directory of ``experiment_sample.project_dir`` to run in
         (``"lin_buckle"`` or ``"riks"``).
+    gate_key : str, optional
+        Name of a scalar in the sample's data that must be present, non-NaN
+        and truthy for the simulation to run. ``None`` (default) always runs.
     **kwargs
         Forwarded verbatim to :class:`F3DASMAbaqusSimulator`.
 
@@ -125,11 +168,14 @@ class StagedAbaqusSimulator(F3DASMAbaqusSimulator):
     ----------
     subdir : str
         The per-stage sub-directory name.
+    gate_key : str or None
+        The gating key, or None when the stage is ungated.
     """
 
-    def __init__(self, subdir: str, **kwargs):
+    def __init__(self, subdir: str, gate_key: Optional[str] = None, **kwargs):
         super().__init__(**kwargs)
         self.subdir = subdir
+        self.gate_key = gate_key
 
     def execute(
         self,
@@ -138,6 +184,10 @@ class StagedAbaqusSimulator(F3DASMAbaqusSimulator):
         **kwargs,
     ) -> ExperimentSample:
         """Point the simulator at ``project_dir/subdir`` and run.
+
+        When ``gate_key`` is set and the sample's value for it is missing,
+        NaN or falsy, the simulation is skipped and the sample is returned
+        unchanged.
 
         Parameters
         ----------
@@ -152,21 +202,169 @@ class StagedAbaqusSimulator(F3DASMAbaqusSimulator):
         Returns
         -------
         ExperimentSample
-            The sample with its simulation outputs stored.
+            The sample with its simulation outputs stored, or the untouched
+            sample when the gate is closed.
         """
-        working_directory = Path(experiment_sample.project_dir) / self.subdir
+        if self.gate_key is not None and not _gate_is_open(
+            experiment_sample.to_dict().get(self.gate_key)
+        ):
+            return experiment_sample
+
+        self._run_in(Path(experiment_sample.project_dir) / self.subdir)
+        return super().execute(experiment_sample, id=id, **kwargs)
+
+    def _run_in(self, working_directory: Path) -> None:
+        """Create ``working_directory`` and point the simulator at it."""
         working_directory.mkdir(parents=True, exist_ok=True)
         self.simulator.working_directory = working_directory
-        return super().execute(experiment_sample, id=id, **kwargs)
+
+
+class RiksSequenceSimulator(StagedAbaqusSimulator):
+    """Riks analysis that tries solver configurations until the class is sure.
+
+    A Riks analysis can stop early. The largest material strain is then only
+    a lower bound, and a design in class 1 can belong in class 2. The class
+    is certain when the strain exceeds ``max_strain`` (class 2), or when the
+    analysis reaches ``min_compression`` (class 1). While neither is true,
+    the design runs again with the next configuration.
+
+    The first certain result is kept. If no result is certain, the one that
+    reaches the largest compression is kept. Its files are in
+    ``subdir/<id>``, and the files of the other attempts are in
+    ``<subdir>_attempts/<id>/<configuration name>``. The output
+    ``riks_configuration`` names the configuration of the kept result.
+
+    Parameters
+    ----------
+    configurations : list of dict
+        Solver configurations in the order in which they are tried. Each has
+        a unique ``name``; the other keys go to the Riks pre-processing
+        script as ``riks_solver``.
+    max_strain : float
+        Material strain above which a design is in class 2.
+    min_compression : float
+        Compression, as a fraction of the pitch, from which a class 1 label
+        is certain.
+    **kwargs
+        Forwarded verbatim to :class:`StagedAbaqusSimulator`.
+    """
+
+    def __init__(
+        self,
+        configurations: list[dict],
+        max_strain: float,
+        min_compression: float,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        names = [c["name"] for c in configurations]
+        if not names or len(set(names)) != len(names):
+            raise ValueError(
+                f"Give at least one configuration, with unique names: {names}"
+            )
+        self.configurations = configurations
+        self.max_strain = float(max_strain)
+        self.min_compression = float(min_compression)
+
+    def execute(
+        self,
+        experiment_sample: ExperimentSample,
+        id: Optional[int] = None,
+        **kwargs,
+    ) -> ExperimentSample:
+        """Run the configurations in order and store the kept result.
+
+        Parameters
+        ----------
+        experiment_sample : ExperimentSample
+            The sample to simulate.
+        id : int, optional
+            Job index forwarded by f3dasm when called with ``pass_id=True``.
+        **kwargs
+            Additional simulation parameters.
+
+        Returns
+        -------
+        ExperimentSample
+            The sample with the kept result, or the untouched sample when
+            the gate is closed.
+
+        Raises
+        ------
+        Exception
+            The last error, when no configuration gives a result.
+        """
+        design = experiment_sample.to_dict()
+        if self.gate_key is not None and not _gate_is_open(
+            design.get(self.gate_key)
+        ):
+            return experiment_sample
+
+        pitch = design["ratio_pitch"] * design["bottom_diameter"]
+        final_dir = Path(experiment_sample.project_dir) / self.subdir
+        attempts_dir = final_dir.with_name(f"{self.subdir}_attempts") / str(id)
+
+        best = None  # (compression, configuration name, results)
+        last_error = None
+        for i, configuration in enumerate(self.configurations):
+            solver = dict(configuration)
+            name = solver.pop("name")
+            # The first attempt runs in its final place, so a design that
+            # needs only one attempt has no attempts folder.
+            self._run_in(final_dir if i == 0 else attempts_dir)
+            try:
+                results = self.simulate(
+                    experiment_sample,
+                    id=id,
+                    **{
+                        **kwargs,
+                        "name": str(id) if i == 0 else name,
+                        "riks_solver": solver,
+                    },
+                )
+            except Exception as error:
+                if len(self.configurations) == 1:
+                    raise
+                logger.warning(
+                    "Design %s: configuration %s failed: %s", id, name, error
+                )
+                last_error = error
+                continue
+            compression = float(np.max(np.abs(results["U"][-1]))) / pitch
+            certain = (
+                results.get("E_max", 0.0) > self.max_strain
+                or compression >= self.min_compression
+            )
+            if certain or best is None or compression > best[0]:
+                best = (compression, name, results)
+            if certain:
+                break
+
+        if best is None:
+            raise last_error
+
+        _, name, results = best
+        first = self.configurations[0]["name"]
+        if name != first:
+            replaced = attempts_dir / first
+            shutil.rmtree(replaced, ignore_errors=True)
+            (final_dir / str(id)).rename(replaced)
+            (attempts_dir / name).rename(final_dir / str(id))
+        return self.store_results(
+            experiment_sample, {**results, "riks_configuration": name}
+        )
 
 
 class MarkAllOpen(Block):
-    """Re-open every job so the next parallel step fans out over all designs.
+    """Re-open every job so the next DataGenerator visits all designs.
 
-    A ``parallel`` :class:`~f3dasm.Step` derives its array size from the
-    number of *open* jobs on disk. After the buckling stage finishes, all
-    jobs are ``finished``; this block resets them to ``open`` before the Riks
-    stage. It replaces the legacy inline ``data.mark_all("open")`` call.
+    Every :class:`~f3dasm.DataGenerator` evaluation mode pulls work from
+    the pool of *open* jobs (a ``parallel`` :class:`~f3dasm.Step` also
+    derives its array size from it). After a stage finishes, all jobs
+    are ``finished``; this block resets them to ``open`` before the next
+    stage that needs them -- the Riks simulator in the ``reset`` step
+    and the scalar post-processor in the ``get_results`` step. It
+    replaces the legacy inline ``data.mark_all("open")`` call.
     """
 
     def call(self, data: ExperimentData, **kwargs) -> ExperimentData:
@@ -253,19 +451,43 @@ def build_pipeline(config: DictConfig) -> Pipeline:
     Returns
     -------
     Pipeline
-        The configured five-step pipeline.
+        The configured six-step pipeline.
     """
+    # max_waiting_time only guards against runaway jobs and is sized to the
+    # stage's SLURM walltime; max_stall_time is what catches dead jobs (a
+    # healthy solve updates its .msg/.sta every increment, i.e. every few
+    # seconds). Do NOT size max_waiting_time to the expected solve time: the
+    # 1782918718 run capped the Riks wait at 120 s while healthy solves took
+    # 15-119 s (median 43 s), which killed the slowest ~13% of the designs
+    # mid-solve.
     simulator_lin_buckle = StagedAbaqusSimulator(
         subdir="lin_buckle",
         py_file=config.scripts.lin_buckle_pre,
         post_py_file=config.scripts.lin_buckle_post,
-        max_waiting_time=60,
+        # A slow eigenvalue solve takes minutes and writes its .msg in blocks,
+        # with 48 s of silence measured between two blocks.
+        max_waiting_time=1800,
+        max_stall_time=300,
     )
-    simulator_riks = StagedAbaqusSimulator(
+    simulator_riks = RiksSequenceSimulator(
+        configurations=OmegaConf.to_container(
+            config.riks_solver.configurations, resolve=True
+        ),
+        max_strain=config.get_results.max_strain,
+        min_compression=config.riks_solver.min_compression,
         subdir="riks",
         py_file=config.scripts.riks_pre,
         post_py_file=config.scripts.riks_post,
-        max_waiting_time=120,
+        max_waiting_time=3600,
+        max_stall_time=120,
+        # A Riks analysis is only meaningful for coilable designs; the gate
+        # also skips samples whose buckling stage failed (coilable is NaN).
+        gate_key="coilable",
+    )
+    post_processor = SupercompressiblePostProcessor(
+        max_strain=config.get_results.max_strain,
+        additional_strain_thresh=config.get_results.additional_strain_thresh,
+        n_interpolation=config.get_results.n_interpolation,
     )
 
     return Pipeline(
@@ -284,8 +506,10 @@ def build_pipeline(config: DictConfig) -> Pipeline:
                 block=simulator_lin_buckle,
                 dependency="afterok",
                 parallel=True,
+                # Two license pools of Brown limit `max_concurrent`, see the
+                # `array` section of config.yaml.
                 resources=SlurmResources(
-                    time="00:30:00", mem="4G", cpus_per_task=1
+                    cpus_per_task=1, **config.array.lin_buckle
                 ),
                 kwargs={"pass_id": True},
             ),
@@ -302,9 +526,7 @@ def build_pipeline(config: DictConfig) -> Pipeline:
                 block=simulator_riks,
                 dependency="afterok",
                 parallel=True,
-                resources=SlurmResources(
-                    time="01:00:00", mem="4G", cpus_per_task=1
-                ),
+                resources=SlurmResources(cpus_per_task=1, **config.array.riks),
                 kwargs={"pass_id": True},
             ),
             Step(
@@ -313,6 +535,19 @@ def build_pipeline(config: DictConfig) -> Pipeline:
                 dependency="afterany",
                 resources=SlurmResources(
                     time="00:10:00", mem="2G", cpus_per_task=1
+                ),
+            ),
+            Step(
+                name="get_results",
+                # A DataGenerator only visits open jobs, and after the
+                # collect step every job is finished -- re-open them
+                # first, as in the reset step. The chained DataGenerator
+                # then runs sequentially in-process (mode default): the
+                # sweep is pure NumPy/SciPy, so no SLURM array is needed.
+                block=MarkAllOpen() >> post_processor,
+                dependency="afterok",
+                resources=SlurmResources(
+                    time="00:20:00", mem="4G", cpus_per_task=1
                 ),
             ),
         ],

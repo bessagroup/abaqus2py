@@ -1,16 +1,17 @@
 defaults:
   - 7d_domain
   - cluster: local
+  - riks_solver: standard
   - override hydra/job_logging: custom
   - _self_
 
 experimentdata:
-  from_file: ./example_design
+  # from_file: ./example_design
 
-  # from_sampling:
-  #   sampler: latin
-  #   seed: 42
-  #   n_samples: 3
+  from_sampling:
+    sampler: latin_sampler
+    seed: 42
+    n_samples: 50000
 
 imperfection:
   mean: -2.705021452041446
@@ -31,8 +32,52 @@ scripts:
   riks_pre: ${scripts_dir}/supercompressible_riks.py
   riks_post: ${scripts_dir}/supercompressible_riks_pp.py
 
+# Thresholds of the get_results scalar post-processing (post_processing.py).
+# max_strain: material strain above which a coilable design is upgraded to
+#   class 2 (needs the E_max scalar from the Riks post-processing).
+# additional_strain_thresh: post-peak strain margin required for the energy
+#   to be defined.
+# n_interpolation: number of interpolation points for the energy integral.
+get_results:
+  max_strain: 0.02
+  additional_strain_thresh: 0.05
+  n_interpolation: 10000
+
+# SLURM array settings of the two Abaqus steps, passed to
+# f3dasm.SlurmResources. In "refill" mode, a chain of short orchestrator jobs
+# keeps `max_concurrent` tasks in the queue, so one slow design holds only its
+# own slot. Each task runs `max_jobs_per_task` designs one after the other:
+# with one design per task, a 24 s buckling job would leave its slot empty
+# until the next poll. A design that fails does not stop the task. A task that
+# reaches `time` loses the designs that it did not run yet.
+#
+# Do not use "waves" with more than one design per task, unless the array size
+# is exact: f3dasm can skip designs silently (bessagroup/f3dasm#374).
+#
+# Licenses limit `max_concurrent`, and all of Brown shares them. `abaqus cae`
+# holds one of 32 QAE tokens while it builds a model or reads results: about
+# half of the time of a buckling design, a few seconds of a Riks design. Each
+# solve holds 15 of 768 SRU tokens, so at most 51 solves run at the same time.
+# Peak memory of the July 2026 runs: 0.8 GB per task.
+array:
+  lin_buckle:
+    submission: refill
+    refill_interval: 60
+    max_concurrent: 32
+    max_jobs_per_task: 40
+    mem: 2G
+    time: "03:00:00"
+  riks:
+    submission: refill
+    refill_interval: 60
+    max_concurrent: 40
+    max_jobs_per_task: 40
+    mem: 2G
+    time: "12:00:00"
+
 # Execution mode of the pipeline: "local" or "slurm". Overridden to "slurm"
-# by run_slurm.sh / when selecting cluster=slurm on an HPC system.
+# by run_slurm.sh / when selecting a SLURM cluster (e.g. cluster=brown_mbessa)
+# on an HPC system.
 mode: local
 
 # Root directory for pipeline run folders; null uses the current directory.

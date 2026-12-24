@@ -15,6 +15,7 @@ jobs:
                   python-version: "3.11"
                   test-script: |
                       cp -r ${{ github.workspace }}/tests ./tests
+                      cp -r ${{ github.workspace }}/studies ./studies
                       cp ${{ github.workspace }}/pyproject.toml ./pyproject.toml
                       uv sync --extra tests --no-install-project --inexact --no-sources
                       uv run --no-sync pytest
