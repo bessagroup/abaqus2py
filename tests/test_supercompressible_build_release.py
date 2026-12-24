@@ -151,7 +151,9 @@ def test_dataset_keeps_all_rows_and_drops_private_content(run_dir, tmp_path):
 def test_private_strings_are_found_inside_archives(tmp_path, monkeypatch):
     monkeypatch.setattr("getpass.getuser", lambda: "jdoe42")
     with zipfile.ZipFile(tmp_path / "a.zip", "w") as archive:
-        archive.writestr("x.txt", "run at /oscar/scratch/me/run on node1831 by jdoe42")
+        archive.writestr(
+            "x.txt", "run at /oscar/scratch/me/run on node1831 by jdoe42"
+        )
     assert private_strings(tmp_path) == {
         "x.txt": ["/oscar/scratch/me/run", "node1831", "jdoe42"]
     }
