@@ -1,6 +1,7 @@
 defaults:
   - 7d_domain
   - cluster: local
+  - riks_solver: standard
   - override hydra/job_logging: custom
   - _self_
 
