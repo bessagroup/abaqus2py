@@ -99,17 +99,13 @@ def test_no_certain_result_keeps_the_largest_compression(tmp_path):
 
 
 def test_a_failed_attempt_does_not_lose_the_earlier_result(tmp_path):
-    _, sample = run(
-        tmp_path, {"a": (0.1, 0.01), "b": TimeoutError("stalled")}
-    )
+    _, sample = run(tmp_path, {"a": (0.1, 0.01), "b": TimeoutError("stalled")})
     assert sample.to_dict()["riks_configuration"] == "a"
     assert which(tmp_path / "riks" / "7") == "a"
 
 
 def test_a_failed_first_attempt_continues(tmp_path):
-    _, sample = run(
-        tmp_path, {"a": RuntimeError("solver"), "b": (0.9, 0.01)}
-    )
+    _, sample = run(tmp_path, {"a": RuntimeError("solver"), "b": (0.9, 0.01)})
     assert sample.to_dict()["riks_configuration"] == "b"
     assert which(tmp_path / "riks" / "7") == "b"
 
@@ -164,6 +160,10 @@ def test_pipeline_reads_the_configurations(overrides, names):
         config = compose(
             "config", overrides=[*overrides, "scripts_dir=/scripts"]
         )
+    # The Slurm resources need a newer f3dasm than the release on PyPI. This
+    # test reads the solver configurations only.
+    config.array.lin_buckle = {}
+    config.array.riks = {}
     steps = {s.name: s.block for s in build_pipeline(config).steps}
     riks = steps["riks"]
     assert [c["name"] for c in riks.configurations] == names
