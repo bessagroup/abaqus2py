@@ -69,6 +69,8 @@ $\frac{d}{D_1}$	|`ratio_d`
 | `sweep_e_max.py` | Standalone `abaqus python` sweep extracting the scalar `E_max` from the retained Riks odbs of a completed run (license-free; run via `sbatch`) |
 | `backfill_scalars.py` | Applies the `get_results` step to a run that finished before the step existed (optionally merging a `sweep_e_max.py` CSV), updating the run folder in place |
 | `rerun_failed.py` | Selects the designs of a run that have no result, and merges the results of their re-run |
+| `build_release.py` | Builds and checks the release folder of the dataset (archives, dataset card, manifest and checksums) |
+| `release_card.md` | Template of the README of the dataset release |
 | `config.yaml` | Configuration file for the experiment |
 | `cluster/` | Hydra config group selecting the execution backend: `local` (in-process), or the `brown` / `brown_mbessa` SLURM configs for Brown's Oscar cluster |
 | `riks_solver/` | Hydra config group with the solver configurations of the Riks step: `standard` (one configuration) or `sequence` (for the 3D problem) |
