@@ -138,7 +138,9 @@ Curves, as NumPy arrays. The Abaqus names are kept:
 | `buckling_failed` | The buckling analysis gave no result | $d3_buckling_failed | $d7_buckling_failed |
 | `riks_failed` | Coilable, but the compression analysis gave no result | $d3_riks_failed | $d7_riks_failed |
 
-Designs without a result stay in the tables, with empty cells.
+Every design has a row. A design that is not coilable has empty cells in the
+columns of the compression analysis. In version 1.0, no design has the status
+`buckling_failed` or `riks_failed`, because the failed designs ran again.
 
 `coilable` comes from the first buckling mode. A design is coilable if the
 top turns around the axis and does not move sideways.
@@ -208,7 +210,9 @@ all of them. The file `riks_solver/sequence.yaml` lists the settings.
   snapshot, and its buckling solver had a limit of 300 iterations.
 - The July run gave no result for the other 36,006 designs. Most of them
   failed because the old code refused a G / E of 1/3 or less. They ran again
-  in December with corrected code and a limit of 10,000 iterations.
+  in December with corrected code and a limit of 10,000 iterations. For 130
+  of them, the buckling analysis did not start or did not finish in that run,
+  so they ran once more with the same code.
 - The settings of the compression analysis are the same in all these runs.
 
 The data does not say which run a design comes from.
