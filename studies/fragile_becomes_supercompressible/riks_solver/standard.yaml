@@ -1,0 +1,5 @@
+# One solver configuration for every design. The 7D problem uses this: its
+# Riks analysis writes no material strain, so it has no class 2.
+min_compression: 0.8
+configurations:
+  - name: standard

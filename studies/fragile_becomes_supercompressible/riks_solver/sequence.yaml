@@ -1,0 +1,31 @@
+# Fixed sequence of solver configurations for the 3D problem. Every design
+# starts with `standard`. While its class is uncertain (strain at most
+# `get_results.max_strain`, and compression below `min_compression`), it runs
+# again with the next configuration.
+#
+# Uncertain designs after each step, of the 717 coilable designs of the July
+# 2026 run: 146, 59, 44, 41, 38. The order puts the largest gain first.
+#
+# Keys that are absent keep the value of `DEFAULT_RIKS_SOLVER` in
+# scripts/supercompressible_riks.py.
+min_compression: 0.8
+configurations:
+  - name: standard
+  - name: no_extrapolation
+    max_num_inc: 1000
+    unsymmetric: true
+    extrapolation: false
+  - name: no_extrapolation_small_steps
+    max_num_inc: 1000
+    initial_arc_inc: 0.02
+    max_arc_inc: 0.02
+    unsymmetric: true
+    extrapolation: false
+  - name: unsymmetric
+    unsymmetric: true
+  - name: small_steps
+    max_num_inc: 2000
+    initial_arc_inc: 0.01
+    min_arc_inc: 1.0e-12
+    max_arc_inc: 0.01
+    max_attempts: 20

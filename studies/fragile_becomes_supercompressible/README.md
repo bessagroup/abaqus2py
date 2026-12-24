@@ -71,6 +71,7 @@ $\frac{d}{D_1}$	|`ratio_d`
 | `rerun_failed.py` | Selects the designs of a run that have no result, and merges the results of their re-run |
 | `config.yaml` | Configuration file for the experiment |
 | `cluster/` | Hydra config group selecting the execution backend: `local` (in-process), or the `brown` / `brown_mbessa` SLURM configs for Brown's Oscar cluster |
+| `riks_solver/` | Hydra config group with the solver configurations of the Riks step: `standard` (one configuration) or `sequence` (for the 3D problem) |
 | `run_slurm.sh` | `sbatch` launcher that submits the pipeline to SLURM |
 | `README.md` | Explanation of this experiment |
 | `img/` | Folder with images used in this file |
@@ -96,6 +97,18 @@ This study is built on the `f3dasm` [`Pipeline`](https://f3dasm.readthedocs.io/e
 1. Pick the cluster config that matches your allocation, or edit one to match your cluster (partition, account, and the `env_setup` module loads your ABAQUS install needs). The shipped configs target Brown's Oscar cluster: `cluster/brown.yaml` (general `default` allocation) and `cluster/brown_mbessa.yaml` (the `mbessa-condo` condo allocation); both load the Bessa-group ABAQUS build with `module load abaqus/2024-mbessa-pskx`.
 2. Submit with `sbatch run_slurm.sh` (which runs `uv run main.py cluster=brown_mbessa ++mode=slurm ++rootdir=...`), or directly: `uv run main.py cluster=brown ++mode=slurm ++rootdir=/path/to/scratch`.
 
+
+### Solver configurations of the Riks step
+
+A Riks analysis can stop before the design is fully compressed. Its largest strain is then only a lower bound, so a class 1 label can be wrong. With `riks_solver=sequence`, such a design runs again with the next solver configuration, until its class is certain: the strain exceeds `get_results.max_strain`, or the compression reaches `riks_solver.min_compression`. If no configuration gives a certain class, the result with the largest compression is kept.
+
+```bash
+sbatch run_slurm.sh riks_solver=sequence
+```
+
+- The output column `riks_configuration` names the configuration of the kept result.
+- The files of the kept result are in `riks/<id>`. The files of the other attempts are in `riks_attempts/<id>/<configuration name>`.
+- The default is `riks_solver=standard`, which runs each design once. Use it for the 7D problem, because its Riks analysis writes no strain.
 
 ### Running the failed designs of a run again
 

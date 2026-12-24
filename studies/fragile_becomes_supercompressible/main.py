@@ -19,7 +19,9 @@ Pipeline steps
                      design's ``lin_buckle/`` sub-directory. Only coilable
                      designs are simulated: samples whose buckling stage
                      produced ``coilable = 0`` (or no result at all) are
-                     skipped and keep empty Riks outputs.
+                     skipped and keep empty Riks outputs. A design whose
+                     class is still uncertain runs again with the next
+                     solver configuration (see ``RiksSequenceSimulator``).
 5. ``post``       -- collect the Riks results into the ExperimentData.
 6. ``get_results`` -- re-open every job and derive the scalar quantities
                      of interest (``sigma_crit``, ``energy`` and the
@@ -33,6 +35,7 @@ Pipeline steps
 
 # Standard
 import logging
+import shutil
 from pathlib import Path
 from typing import Optional
 
@@ -52,13 +55,14 @@ from f3dasm import (
     create_sampler,
 )
 from f3dasm.design import Domain
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from post_processing import SupercompressiblePostProcessor
 
 # Local
 from abaqus2py import F3DASMAbaqusSimulator
 
 f3dasm_logger = logging.getLogger("f3dasm")
+logger = logging.getLogger("abaqus2py")
 
 #                                                          Authorship & Credits
 # =============================================================================
@@ -206,10 +210,149 @@ class StagedAbaqusSimulator(F3DASMAbaqusSimulator):
         ):
             return experiment_sample
 
-        working_directory = Path(experiment_sample.project_dir) / self.subdir
+        self._run_in(Path(experiment_sample.project_dir) / self.subdir)
+        return super().execute(experiment_sample, id=id, **kwargs)
+
+    def _run_in(self, working_directory: Path) -> None:
+        """Create ``working_directory`` and point the simulator at it."""
         working_directory.mkdir(parents=True, exist_ok=True)
         self.simulator.working_directory = working_directory
-        return super().execute(experiment_sample, id=id, **kwargs)
+
+
+class RiksSequenceSimulator(StagedAbaqusSimulator):
+    """Riks analysis that tries solver configurations until the class is sure.
+
+    A Riks analysis can stop early. The largest material strain is then only
+    a lower bound, and a design in class 1 can belong in class 2. The class
+    is certain when the strain exceeds ``max_strain`` (class 2), or when the
+    analysis reaches ``min_compression`` (class 1). While neither is true,
+    the design runs again with the next configuration.
+
+    The first certain result is kept. If no result is certain, the one that
+    reaches the largest compression is kept. Its files are in
+    ``subdir/<id>``, and the files of the other attempts are in
+    ``<subdir>_attempts/<id>/<configuration name>``. The output
+    ``riks_configuration`` names the configuration of the kept result.
+
+    Parameters
+    ----------
+    configurations : list of dict
+        Solver configurations in the order in which they are tried. Each has
+        a unique ``name``; the other keys go to the Riks pre-processing
+        script as ``riks_solver``.
+    max_strain : float
+        Material strain above which a design is in class 2.
+    min_compression : float
+        Compression, as a fraction of the pitch, from which a class 1 label
+        is certain.
+    **kwargs
+        Forwarded verbatim to :class:`StagedAbaqusSimulator`.
+    """
+
+    def __init__(
+        self,
+        configurations: list[dict],
+        max_strain: float,
+        min_compression: float,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        names = [c["name"] for c in configurations]
+        if not names or len(set(names)) != len(names):
+            raise ValueError(
+                f"Give at least one configuration, with unique names: {names}"
+            )
+        self.configurations = configurations
+        self.max_strain = float(max_strain)
+        self.min_compression = float(min_compression)
+
+    def execute(
+        self,
+        experiment_sample: ExperimentSample,
+        id: Optional[int] = None,
+        **kwargs,
+    ) -> ExperimentSample:
+        """Run the configurations in order and store the kept result.
+
+        Parameters
+        ----------
+        experiment_sample : ExperimentSample
+            The sample to simulate.
+        id : int, optional
+            Job index forwarded by f3dasm when called with ``pass_id=True``.
+        **kwargs
+            Additional simulation parameters.
+
+        Returns
+        -------
+        ExperimentSample
+            The sample with the kept result, or the untouched sample when
+            the gate is closed.
+
+        Raises
+        ------
+        Exception
+            The last error, when no configuration gives a result.
+        """
+        design = experiment_sample.to_dict()
+        if self.gate_key is not None and not _gate_is_open(
+            design.get(self.gate_key)
+        ):
+            return experiment_sample
+
+        pitch = design["ratio_pitch"] * design["bottom_diameter"]
+        final_dir = Path(experiment_sample.project_dir) / self.subdir
+        attempts_dir = final_dir.with_name(f"{self.subdir}_attempts") / str(id)
+
+        best = None  # (compression, configuration name, results)
+        last_error = None
+        for i, configuration in enumerate(self.configurations):
+            solver = dict(configuration)
+            name = solver.pop("name")
+            # The first attempt runs in its final place, so a design that
+            # needs only one attempt has no attempts folder.
+            self._run_in(final_dir if i == 0 else attempts_dir)
+            try:
+                results = self.simulate(
+                    experiment_sample,
+                    id=id,
+                    **{
+                        **kwargs,
+                        "name": str(id) if i == 0 else name,
+                        "riks_solver": solver,
+                    },
+                )
+            except Exception as error:
+                if len(self.configurations) == 1:
+                    raise
+                logger.warning(
+                    "Design %s: configuration %s failed: %s", id, name, error
+                )
+                last_error = error
+                continue
+            compression = float(np.max(np.abs(results["U"][-1]))) / pitch
+            certain = (
+                results.get("E_max", 0.0) > self.max_strain
+                or compression >= self.min_compression
+            )
+            if certain or best is None or compression > best[0]:
+                best = (compression, name, results)
+            if certain:
+                break
+
+        if best is None:
+            raise last_error
+
+        _, name, results = best
+        first = self.configurations[0]["name"]
+        if name != first:
+            replaced = attempts_dir / first
+            shutil.rmtree(replaced, ignore_errors=True)
+            (final_dir / str(id)).rename(replaced)
+            (attempts_dir / name).rename(final_dir / str(id))
+        return self.store_results(
+            experiment_sample, {**results, "riks_configuration": name}
+        )
 
 
 class MarkAllOpen(Block):
@@ -326,7 +469,12 @@ def build_pipeline(config: DictConfig) -> Pipeline:
         max_waiting_time=1800,
         max_stall_time=300,
     )
-    simulator_riks = StagedAbaqusSimulator(
+    simulator_riks = RiksSequenceSimulator(
+        configurations=OmegaConf.to_container(
+            config.riks_solver.configurations, resolve=True
+        ),
+        max_strain=config.get_results.max_strain,
+        min_compression=config.riks_solver.min_compression,
         subdir="riks",
         py_file=config.scripts.riks_pre,
         post_py_file=config.scripts.riks_post,
